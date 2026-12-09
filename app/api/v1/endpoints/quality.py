@@ -6,10 +6,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Path, Query, status
 from sqlalchemy.orm import Session
 
+from app.api.v1.endpoints.auth import get_current_user
 from app.db.session import get_db
 from app.models.data_quality_run import DataQualityRun
 from app.models.rejected_record import RejectedRecord
 from app.models.silver_record import SilverRecord
+from app.models.user import User
 from app.schemas.quality import (
     QualityRunRead,
     RejectedRecordRead,
@@ -90,6 +92,46 @@ def process_batch(
 
 
 @router.get(
+    "/quality-runs",
+    response_model=list[QualityRunRead],
+    status_code=status.HTTP_200_OK,
+    summary="List Data Quality Runs",
+    description=(
+        "Retrieves paginated Data Quality runs with optional batch_id and "
+        "status filtering."
+    ),
+)
+def list_quality_runs(
+    current_user: Annotated[User, Depends(get_current_user)],
+    service: Annotated[DataQualityService, Depends(get_quality_service)],
+    skip: Annotated[int, Query(description="Number of runs to skip", ge=0)] = 0,
+    limit: Annotated[
+        int, Query(description="Maximum runs to return", ge=1, le=100)
+    ] = 20,
+    batch_id: Annotated[
+        uuid.UUID | None, Query(description="Filter by batch UUID")
+    ] = None,
+    run_status: Annotated[
+        str | None,
+        Query(
+            alias="status",
+            description="Filter by status (running, succeeded, failed)",
+            pattern="^(running|succeeded|failed)$",
+        ),
+    ] = None,
+) -> list[QualityRunRead]:
+    """Lists persisted Data Quality runs."""
+    _ = current_user
+    runs = service.list_runs(
+        skip=skip,
+        limit=limit,
+        batch_uuid=batch_id,
+        run_status=run_status,
+    )
+    return [_map_run(r) for r in runs]
+
+
+@router.get(
     "/quality-runs/{run_id}",
     response_model=QualityRunRead,
     status_code=status.HTTP_200_OK,
@@ -154,6 +196,40 @@ def list_rejected_records(
         limit=limit,
     )
     return [_map_rejected(r, batch.batch_id) for r in records]
+
+
+@router.get(
+    "/rejected-records",
+    response_model=list[RejectedRecordRead],
+    status_code=status.HTTP_200_OK,
+    summary="List Rejected Records Across Batches",
+    description=(
+        "Retrieves paginated quarantined records across batches with optional "
+        "batch_id filtering."
+    ),
+)
+def list_all_rejected_records(
+    current_user: Annotated[User, Depends(get_current_user)],
+    service: Annotated[DataQualityService, Depends(get_quality_service)],
+    skip: Annotated[int, Query(description="Number of records to skip", ge=0)] = 0,
+    limit: Annotated[
+        int, Query(description="Maximum records to return", ge=1, le=200)
+    ] = 50,
+    batch_id: Annotated[
+        uuid.UUID | None, Query(description="Filter by batch UUID")
+    ] = None,
+) -> list[RejectedRecordRead]:
+    """Lists quarantined records across batches."""
+    _ = current_user
+    records = service.list_all_rejected_records(
+        skip=skip,
+        limit=limit,
+        batch_uuid=batch_id,
+    )
+    return [
+        _map_rejected(r, r.batch.batch_id if r.batch else uuid.UUID(int=0))
+        for r in records
+    ]
 
 
 @router.get(

@@ -311,3 +311,31 @@ class DataQualityService:
                 detail=f"Rejected record with ID {record_id} not found.",
             )
         return record
+
+    def list_runs(
+        self,
+        skip: int = 0,
+        limit: int = 20,
+        batch_uuid: uuid.UUID | None = None,
+        run_status: str | None = None,
+    ) -> list[DataQualityRun]:
+        """Lists persisted Data Quality runs with optional filters."""
+        return self.quality_repository.list_runs(
+            skip=skip,
+            limit=limit,
+            batch_uuid=batch_uuid,
+            status=run_status,
+        )
+
+    def list_all_rejected_records(
+        self,
+        skip: int = 0,
+        limit: int = 50,
+        batch_uuid: uuid.UUID | None = None,
+    ) -> list[RejectedRecord]:
+        """Lists rejected records across batches with optional batch filter."""
+        return self.quality_repository.list_rejected_records(
+            skip=skip,
+            limit=limit,
+            batch_uuid=batch_uuid,
+        )

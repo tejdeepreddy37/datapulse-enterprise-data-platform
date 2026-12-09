@@ -5,9 +5,10 @@ from typing import Any
 
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.models.data_quality_run import DataQualityRun
+from app.models.ingestion_batch import IngestionBatch
 from app.models.rejected_record import RejectedRecord
 from app.models.silver_record import SilverRecord
 
@@ -36,6 +37,24 @@ class QualityRepository:
         """Retrieves a DataQualityRun by public UUID."""
         stmt = select(DataQualityRun).where(DataQualityRun.run_id == run_uuid)
         return self.db.scalars(stmt).first()
+
+    def list_runs(
+        self,
+        skip: int = 0,
+        limit: int = 20,
+        batch_uuid: uuid.UUID | None = None,
+        status: str | None = None,
+    ) -> list[DataQualityRun]:
+        """Lists DataQualityRun records with eager-loaded batch (no N+1)."""
+        stmt = select(DataQualityRun).options(joinedload(DataQualityRun.batch))
+        if batch_uuid is not None:
+            stmt = stmt.join(DataQualityRun.batch).where(
+                IngestionBatch.batch_id == batch_uuid
+            )
+        if status is not None:
+            stmt = stmt.where(DataQualityRun.status == status)
+        stmt = stmt.order_by(DataQualityRun.id.desc()).offset(skip).limit(limit)
+        return list(self.db.scalars(stmt).all())
 
     def get_latest_succeeded_run_for_batch(
         self, batch_id: int
@@ -172,6 +191,25 @@ class QualityRepository:
     def get_rejected_record_by_id(self, record_id: int) -> RejectedRecord | None:
         """Retrieves a single rejected record by primary key."""
         return self.db.get(RejectedRecord, record_id)
+
+    def list_rejected_records(
+        self,
+        skip: int = 0,
+        limit: int = 50,
+        batch_uuid: uuid.UUID | None = None,
+    ) -> list[RejectedRecord]:
+        """Lists RejectedRecord rows across batches with eager-loaded batch."""
+        stmt = select(RejectedRecord).options(joinedload(RejectedRecord.batch))
+        if batch_uuid is not None:
+            stmt = stmt.join(RejectedRecord.batch).where(
+                IngestionBatch.batch_id == batch_uuid
+            )
+        stmt = (
+            stmt.order_by(RejectedRecord.rejected_at.desc(), RejectedRecord.id.desc())
+            .offset(skip)
+            .limit(limit)
+        )
+        return list(self.db.scalars(stmt).all())
 
     def clear_records_for_failed_runs(self, batch_id: int) -> None:
         """Removes records belonging exclusively to failed runs of a batch."""

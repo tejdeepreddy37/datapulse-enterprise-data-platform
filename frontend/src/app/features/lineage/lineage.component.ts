@@ -172,7 +172,9 @@ import { DataSource } from '../../core/models/source.model';
             <div class="node-body">
               <div *ngIf="matchingSilver" class="outcome-box success">
                 <div class="outcome-title">CONFORMANCE PASSED</div>
-                <div class="outcome-desc font-mono">Promoted to Silver Layer</div>
+                <div class="outcome-desc font-mono">
+                  {{ matchingGoldPromotion?.promoted ? 'Promoted to Silver & Gold' : 'Promoted to Silver Layer' }}
+                </div>
               </div>
               <div *ngIf="matchingRejected" class="outcome-box danger">
                 <div class="outcome-title">VALIDATION FAILED</div>
@@ -810,6 +812,10 @@ export class LineageComponent implements OnInit, OnDestroy {
   selectedBronzeRecord: BronzeRecordRead | null = null;
   silverRecords: SilverRecordRead[] = [];
   rejectedRecords: RejectedRecordRead[] = [];
+  goldPromotionMap = new Map<
+    number,
+    { inventoryId: number | null; salesId: number | null; promoted: boolean }
+  >();
   recordFilter: 'all' | 'silver' | 'quarantined' = 'all';
 
   get silverCount(): number {
@@ -842,6 +848,13 @@ export class LineageComponent implements OnInit, OnDestroy {
     return this.rejectedRecords.find(
       (r) => r.bronze_record_id === this.selectedBronzeRecord!.id || r.record_index === this.selectedBronzeRecord!.record_index
     );
+  }
+
+  get matchingGoldPromotion():
+    | { inventoryId: number | null; salesId: number | null; promoted: boolean }
+    | undefined {
+    if (!this.selectedBronzeRecord) return undefined;
+    return this.goldPromotionMap.get(this.selectedBronzeRecord.id);
   }
 
   ngOnInit(): void {
@@ -894,7 +907,58 @@ export class LineageComponent implements OnInit, OnDestroy {
 
   onBatchSelected(batchId: string): void {
     this.selectedBatchId = batchId;
+    this.currentQualityRun = null;
+    this.goldPromotionMap.clear();
     this.cdr.markForCheck();
+
+    if (!this.modeService.isDemo()) {
+      this.batchService.getBatchLineage(batchId).subscribe({
+        next: (lineage) => {
+          this.currentBatch = lineage.batch;
+          this.currentSource = lineage.source;
+          this.currentQualityRun = lineage.quality_run;
+          this.bronzeRecords = lineage.records.map((item) => ({
+            id: item.bronze_record_id,
+            batch_id: lineage.batch.batch_id,
+            source_id: lineage.source.id,
+            record_index: item.record_index,
+            raw_data: item.raw_data,
+            ingested_at: item.ingested_at,
+          }));
+          this.silverRecords = lineage.records
+            .filter((item) => item.outcome === 'promoted' && item.silver_record_id !== null)
+            .map((item) => ({
+              id: item.silver_record_id!,
+              batch_id: lineage.batch.batch_id,
+              bronze_record_id: item.bronze_record_id,
+              record_index: item.record_index,
+              standardized_data: item.standardized_data || {},
+              created_at: item.ingested_at,
+            }));
+          this.rejectedRecords = lineage.records
+            .filter((item) => item.outcome === 'quarantined' && item.rejected_record_id !== null)
+            .map((item) => ({
+              id: item.rejected_record_id!,
+              batch_id: lineage.batch.batch_id,
+              bronze_record_id: item.bronze_record_id,
+              record_index: item.record_index,
+              rejection_reasons: item.rejection_reasons,
+              rejected_at: item.ingested_at,
+            }));
+          for (const item of lineage.records) {
+            this.goldPromotionMap.set(item.bronze_record_id, {
+              inventoryId: item.gold_inventory_item_id,
+              salesId: item.gold_sales_contribution_id,
+              promoted: item.promoted_to_gold,
+            });
+          }
+          this.selectedBronzeRecord =
+            this.bronzeRecords.length > 0 ? this.bronzeRecords[0] : null;
+          this.cdr.markForCheck();
+        },
+      });
+      return;
+    }
 
     this.batchService.getBatch(batchId).subscribe({
       next: (detail) => {
@@ -911,15 +975,12 @@ export class LineageComponent implements OnInit, OnDestroy {
       },
     });
 
-    this.currentQualityRun = null;
-    if (this.modeService.isDemo()) {
-      this.qualityService.processBatch(batchId).subscribe({
-        next: (run) => {
-          this.currentQualityRun = run;
-          this.cdr.markForCheck();
-        },
-      });
-    }
+    this.qualityService.processBatch(batchId).subscribe({
+      next: (run) => {
+        this.currentQualityRun = run;
+        this.cdr.markForCheck();
+      },
+    });
 
     this.batchService.getBronzeRecords(batchId).subscribe({
       next: (records) => {
@@ -934,7 +995,6 @@ export class LineageComponent implements OnInit, OnDestroy {
     this.qualityService.getSilverRecords(batchId).subscribe({
       next: (records) => {
         this.silverRecords = records;
-        this.updateDerivedQualityRun();
         this.cdr.markForCheck();
       },
     });
@@ -942,29 +1002,9 @@ export class LineageComponent implements OnInit, OnDestroy {
     this.qualityService.getRejectedRecords(batchId).subscribe({
       next: (records) => {
         this.rejectedRecords = records;
-        this.updateDerivedQualityRun();
         this.cdr.markForCheck();
       },
     });
-  }
-
-  private updateDerivedQualityRun(): void {
-    if (this.currentQualityRun || this.modeService.isDemo()) return;
-    if (this.silverRecords.length > 0 || this.rejectedRecords.length > 0) {
-      this.currentQualityRun = {
-        id: 0,
-        run_id: 'live-evaluated',
-        batch_id: this.selectedBatchId,
-        status: 'succeeded',
-        records_examined: this.silverRecords.length + this.rejectedRecords.length,
-        records_valid: this.silverRecords.length,
-        records_rejected: this.rejectedRecords.length,
-        started_at: this.currentBatch?.started_at || new Date().toISOString(),
-        completed_at: this.currentBatch?.completed_at || new Date().toISOString(),
-        error_message: null,
-        summary: {},
-      };
-    }
   }
 
   selectBronzeRecord(record: BronzeRecordRead): void {

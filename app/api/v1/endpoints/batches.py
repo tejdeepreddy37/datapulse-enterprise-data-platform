@@ -6,9 +6,19 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy.orm import Session
 
+from app.api.v1.endpoints.auth import get_current_user
 from app.db.session import get_db
+from app.models.user import User
 from app.repositories.batch import BatchRepository
-from app.schemas.batch import BatchDetailRead, BatchRead, BronzeRecordRead
+from app.schemas.batch import (
+    BatchDetailRead,
+    BatchLineageResponse,
+    BatchRead,
+    BronzeRecordRead,
+    RecordLineageItem,
+)
+from app.schemas.data_source import DataSourceResponse
+from app.schemas.quality import QualityRunRead, RejectionReason
 
 router = APIRouter(prefix="/batches", tags=["Batches"])
 
@@ -123,3 +133,123 @@ def get_batch_records(
         )
         for record in records
     ]
+
+
+@router.get(
+    "/{batch_id}/lineage",
+    response_model=BatchLineageResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get Persisted Batch Lineage",
+    description=(
+        "Retrieves paginated end-to-end record lineage from Source and Batch "
+        "through Bronze, Data Quality, Silver/Quarantine, and Gold promotion."
+    ),
+)
+def get_batch_lineage(
+    batch_id: Annotated[uuid.UUID, Path(description="Public batch UUID")],
+    current_user: Annotated[User, Depends(get_current_user)],
+    repository: Annotated[BatchRepository, Depends(get_batch_repository)],
+    skip: Annotated[int, Query(description="Number of records to skip", ge=0)] = 0,
+    limit: Annotated[
+        int, Query(description="Maximum records to return", ge=1, le=500)
+    ] = 50,
+) -> BatchLineageResponse:
+    """Returns persisted end-to-end lineage for a batch without N+1 queries."""
+    _ = current_user
+    batch = repository.get_batch_with_source(batch_id)
+    if not batch:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Batch with ID '{batch_id}' not found.",
+        )
+
+    total_records = repository.count_records_for_batch(batch.id)
+    quality_run = repository.get_latest_quality_run_for_batch(batch.id)
+    bronze_records = repository.list_records_for_batch(
+        batch_id=batch.id,
+        skip=skip,
+        limit=limit,
+    )
+    (
+        silver_by_bronze,
+        rejected_by_bronze,
+        gold_inv_by_silver,
+        gold_sales_by_silver,
+    ) = repository.get_lineage_maps([r.id for r in bronze_records])
+
+    lineage_items: list[RecordLineageItem] = []
+    for rec in bronze_records:
+        silver = silver_by_bronze.get(rec.id)
+        rejected = rejected_by_bronze.get(rec.id)
+
+        if silver is not None:
+            gold_inv = gold_inv_by_silver.get(silver.id)
+            gold_sales = gold_sales_by_silver.get(silver.id)
+            lineage_items.append(
+                RecordLineageItem(
+                    bronze_record_id=rec.id,
+                    record_index=rec.record_index,
+                    raw_data=rec.raw_data,
+                    ingested_at=rec.ingested_at,
+                    outcome="promoted",
+                    silver_record_id=silver.id,
+                    standardized_data=silver.standardized_data,
+                    gold_inventory_item_id=gold_inv.id if gold_inv else None,
+                    gold_sales_contribution_id=(
+                        gold_sales.id if gold_sales else None
+                    ),
+                    promoted_to_gold=bool(gold_inv or gold_sales),
+                )
+            )
+        elif rejected is not None:
+            lineage_items.append(
+                RecordLineageItem(
+                    bronze_record_id=rec.id,
+                    record_index=rec.record_index,
+                    raw_data=rec.raw_data,
+                    ingested_at=rec.ingested_at,
+                    outcome="quarantined",
+                    rejected_record_id=rejected.id,
+                    rejection_reasons=[
+                        RejectionReason(**r) for r in rejected.rejection_reasons
+                    ],
+                )
+            )
+        else:
+            lineage_items.append(
+                RecordLineageItem(
+                    bronze_record_id=rec.id,
+                    record_index=rec.record_index,
+                    raw_data=rec.raw_data,
+                    ingested_at=rec.ingested_at,
+                    outcome="pending",
+                )
+            )
+
+    quality_run_read = (
+        QualityRunRead(
+            id=quality_run.id,
+            run_id=quality_run.run_id,
+            batch_id=batch.batch_id,
+            status=quality_run.status,
+            records_examined=quality_run.records_examined,
+            records_valid=quality_run.records_valid,
+            records_rejected=quality_run.records_rejected,
+            started_at=quality_run.started_at,
+            completed_at=quality_run.completed_at,
+            error_message=quality_run.error_message,
+            summary=quality_run.summary,
+        )
+        if quality_run
+        else None
+    )
+
+    return BatchLineageResponse(
+        batch=BatchDetailRead.model_validate(batch),
+        source=DataSourceResponse.model_validate(batch.source),
+        quality_run=quality_run_read,
+        total_records=total_records,
+        skip=skip,
+        limit=limit,
+        records=lineage_items,
+    )

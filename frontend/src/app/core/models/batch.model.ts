@@ -1,3 +1,6 @@
+import { DataSource } from './source.model';
+import { QualityRunRead, RejectionReason } from './quality.model';
+
 export type BatchStatus = 'running' | 'succeeded' | 'failed';
 
 export interface BatchRead {
@@ -24,4 +27,29 @@ export interface BronzeRecordRead {
   record_index: number;
   raw_data: Record<string, any>;
   ingested_at: string;
+}
+
+export interface RecordLineageItem {
+  bronze_record_id: number;
+  record_index: number;
+  raw_data: Record<string, any>;
+  ingested_at: string;
+  outcome: 'promoted' | 'quarantined' | 'pending';
+  silver_record_id: number | null;
+  standardized_data: Record<string, any> | null;
+  rejected_record_id: number | null;
+  rejection_reasons: RejectionReason[];
+  gold_inventory_item_id: number | null;
+  gold_sales_contribution_id: number | null;
+  promoted_to_gold: boolean;
+}
+
+export interface BatchLineageResponse {
+  batch: BatchDetailRead;
+  source: DataSource;
+  quality_run: QualityRunRead | null;
+  total_records: number;
+  skip: number;
+  limit: number;
+  records: RecordLineageItem[];
 }

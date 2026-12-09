@@ -2,7 +2,12 @@ import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { Observable, of } from 'rxjs';
 import { environment } from '../../../environments/environment';
-import { BatchRead, BatchDetailRead, BronzeRecordRead } from '../models/batch.model';
+import {
+  BatchRead,
+  BatchDetailRead,
+  BronzeRecordRead,
+  BatchLineageResponse,
+} from '../models/batch.model';
 import { ModeService } from './mode.service';
 
 @Injectable({
@@ -71,6 +76,17 @@ export class BatchService {
     }
     const params = new HttpParams().set('skip', skip).set('limit', limit);
     return this.http.get<BronzeRecordRead[]>(`${this.baseUrl}/${batchId}/records`, {
+      params,
+    });
+  }
+
+  getBatchLineage(
+    batchId: string,
+    skip = 0,
+    limit = 50
+  ): Observable<BatchLineageResponse> {
+    const params = new HttpParams().set('skip', skip).set('limit', limit);
+    return this.http.get<BatchLineageResponse>(`${this.baseUrl}/${batchId}/lineage`, {
       params,
     });
   }

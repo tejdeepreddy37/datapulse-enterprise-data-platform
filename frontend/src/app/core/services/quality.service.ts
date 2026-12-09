@@ -28,6 +28,55 @@ export class QualityService {
     );
   }
 
+  getQualityRuns(
+    skip = 0,
+    limit = 20,
+    batchId?: string,
+    status?: string
+  ): Observable<QualityRunRead[]> {
+    if (this.modeService.isDemo()) {
+      let runs = Object.values(this.modeService.demoQualityRuns);
+      if (batchId) {
+        runs = runs.filter((r) => r.batch_id === batchId);
+      }
+      if (status) {
+        runs = runs.filter((r) => r.status === status);
+      }
+      return of(runs.slice(skip, skip + limit));
+    }
+    let params = new HttpParams().set('skip', skip).set('limit', limit);
+    if (batchId) {
+      params = params.set('batch_id', batchId);
+    }
+    if (status) {
+      params = params.set('status', status);
+    }
+    return this.http.get<QualityRunRead[]>(`${this.apiUrl}/quality-runs`, {
+      params,
+    });
+  }
+
+  getAllRejectedRecords(
+    skip = 0,
+    limit = 50,
+    batchId?: string
+  ): Observable<RejectedRecordRead[]> {
+    if (this.modeService.isDemo()) {
+      let records = this.modeService.demoRejectedRecords;
+      if (batchId) {
+        records = records.filter((r) => r.batch_id === batchId);
+      }
+      return of(records.slice(skip, skip + limit));
+    }
+    let params = new HttpParams().set('skip', skip).set('limit', limit);
+    if (batchId) {
+      params = params.set('batch_id', batchId);
+    }
+    return this.http.get<RejectedRecordRead[]>(`${this.apiUrl}/rejected-records`, {
+      params,
+    });
+  }
+
   getQualityRun(runId: string): Observable<QualityRunRead> {
     if (this.modeService.isDemo()) {
       const runs = Object.values(this.modeService.demoQualityRuns);

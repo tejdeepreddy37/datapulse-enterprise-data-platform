@@ -1,0 +1,83 @@
+name: DataPulse CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  backend:
+    name: Backend Lint, Unit & PostgreSQL Integration Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: datapulse_test
+          POSTGRES_PASSWORD: datapulse_test_password
+          POSTGRES_DB: datapulse_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U datapulse_test -d datapulse_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run Ruff linter
+        run: ruff check app tests alembic
+
+      - name: Run SQLite unit & API tests
+        run: pytest tests/ -m "not postgres" -v
+
+      - name: Run PostgreSQL integration tests
+        env:
+          DATAPULSE_TEST_DATABASE_URL: postgresql+psycopg://datapulse_test:datapulse_test_password@localhost:5432/datapulse_test
+        run: pytest -m postgres -v
+
+  frontend:
+    name: Frontend Unit Tests & Production Build
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Angular unit tests
+        run: npx ng test --watch=false
+
+      - name: Run Angular production build
+        run: npx ng build

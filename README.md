@@ -170,7 +170,49 @@ To maintain interview-defensible clarity and transparency, the project strictly 
 
 ## Architecture and Directory Structure
 
-The repository contains a FastAPI + PostgreSQL backend (`app/`, `alembic/`, `tests/`) and an Angular 21 frontend (`frontend/`):
+### Verified System Architecture & Medallion Data Flow
+
+```mermaid
+flowchart LR
+    subgraph Client["Angular 21 SPA (:4200)"]
+        UI["Overview, Sources, Ingestion, Quality, Lineage, Gold"]
+    end
+
+    subgraph Proxy["Proxy / Edge"]
+        P["proxy.conf.json / Nginx (/api, /health -> :8000)"]
+    end
+
+    subgraph Backend["FastAPI Backend (:8000)"]
+        AUTH["/api/v1/auth"]
+        SRC["/api/v1/sources"]
+        ING["/api/v1/sources/{id}/ingest/*"]
+        BAT["/api/v1/batches & /lineage"]
+        QUAL["/api/v1/quality-runs & /rejected-records"]
+        GOLD["/api/v1/gold/*"]
+    end
+
+    subgraph Database["PostgreSQL 16 (:5432)"]
+        T_USR[("users")]
+        T_SRC[("data_sources")]
+        T_BRZ[("ingestion_batches & bronze_records")]
+        T_QUAL[("data_quality_runs")]
+        T_SLV[("silver_records")]
+        T_REJ[("rejected_records")]
+        T_GOLD[("gold_watermarks, gold_processing_runs, gold_inventory_items, gold_sales_summary, gold_sales_contributions, gold_supplier_performance")]
+    end
+
+    UI --> P --> Backend
+    AUTH --> T_USR
+    SRC --> T_SRC
+    ING --> T_BRZ
+    BAT --> T_BRZ & T_SLV & T_REJ & T_GOLD
+    QUAL --> T_QUAL & T_SLV & T_REJ
+    T_BRZ -->|"Quality Gate (E = V + R)"| T_SLV & T_REJ
+    T_SLV -->|"Incremental Watermark Engine"| T_GOLD
+    GOLD --> T_GOLD
+```
+
+The repository contains a FastAPI + PostgreSQL backend (`app/`, `alembic/`, `tests/`), an Angular 21 frontend (`frontend/`), Docker Compose configuration, and GitHub Actions CI (`.github/workflows/ci.yml`):
 
 ```text
 datapulse/
@@ -296,27 +338,120 @@ npx ng serve --port 4200 --proxy-config proxy.conf.json
 - `GET /api/v1/batches?skip=0&limit=20&source_id=1&status=succeeded` — Paginated ingestion batch history with optional filters (200 OK)
 - `GET /api/v1/batches/{batch_id}` — Inspect detailed batch operational metadata and diagnostics by public UUID (200 OK / 404 Not Found)
 - `GET /api/v1/batches/{batch_id}/records?skip=0&limit=50` — Paginated raw Bronze records for a batch in record_index ASC order (200 OK / 404 Not Found)
+- `GET /api/v1/batches/{batch_id}/lineage?skip=0&limit=50` — Authenticated, paginated end-to-end batch lineage from Source and Batch through Bronze, Data Quality, Silver/Quarantine, and Gold promotion (200 OK / 401 / 404)
 
 ### 5. Data Quality, Silver & Rejection Management
 - `POST /api/v1/batches/{batch_id}/process` — Execute data quality validation, persist valid records to Silver, persist invalid records to Rejections (200 OK / 400 / 404 / 409 Conflict)
+- `GET /api/v1/quality-runs?skip=0&limit=20&batch_id=...&status=succeeded` — Authenticated, paginated list of Data Quality runs (200 OK / 401)
 - `GET /api/v1/quality-runs/{run_id}` — Inspect quality run operational diagnostics, counts, and violation breakdown (200 OK / 404 Not Found)
 - `GET /api/v1/batches/{batch_id}/silver-records?skip=0&limit=50` — Paginated standardized Silver records in record_index ASC order (200 OK / 404 Not Found)
 - `GET /api/v1/batches/{batch_id}/rejected-records?skip=0&limit=50` — Paginated rejected records with detailed reasons in record_index ASC order (200 OK / 404 Not Found)
+- `GET /api/v1/rejected-records?skip=0&limit=50&batch_id=...` — Authenticated, paginated quarantined records across batches (200 OK / 401)
 - `GET /api/v1/rejected-records/{record_id}` — Single rejected record detail with structured failure reasons (200 OK / 404 Not Found)
+
+---
+
+## Docker Compose Quickstart
+
+Run PostgreSQL 16, FastAPI (with automatic `alembic upgrade head`), and the Angular frontend via Docker Compose:
+
+```bash
+cp .env.example .env
+# Edit .env and set a strong SECRET_KEY (e.g. `openssl rand -hex 32`)
+docker compose up --build
+```
+
+Services will be available at:
+- **Angular Frontend**: [http://localhost:4200](http://localhost:4200)
+- **FastAPI Backend & OpenAPI Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
+
+---
+
+## Sample End-to-End API Workflow
+
+```bash
+# 1. Register a user and capture the Bearer token
+TOKEN=$(curl -s -X POST http://localhost:8000/api/v1/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email":"engineer@datapulse.io","password":"StrongPassword123!","full_name":"Data Engineer","role":"admin"}' \
+  | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
+
+# 2. Register a CSV data source with validation rules
+SOURCE_ID=$(curl -s -X POST http://localhost:8000/api/v1/sources \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Warehouse Stock CSV",
+    "source_type": "csv",
+    "validation_config": {
+      "version": 1,
+      "fields": {
+        "sku": {"type": "string", "required": true, "min_length": 3},
+        "quantity": {"type": "integer", "required": true, "min": 1},
+        "unit_price": {"type": "number", "required": true, "min": 0.01},
+        "warehouse": {"type": "string", "required": true, "allowed_values": ["WH-NORTH", "WH-SOUTH"]}
+      }
+    }
+  }' | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
+
+# 3. Upload a CSV batch (2 valid rows, 1 invalid row)
+cat << 'EOF' > /tmp/sample_stock.csv
+sku,product_name,quantity,unit_price,warehouse
+SKU-101,Precision Bearing,50,42.50,WH-NORTH
+SKU-102,Flow Sensor,25,120.00,WH-SOUTH
+SKU-ERR,Bad Quantity,-5,10.00,WH-NORTH
+EOF
+
+BATCH_ID=$(curl -s -X POST "http://localhost:8000/api/v1/sources/${SOURCE_ID}/ingest/csv" \
+  -F "file=@/tmp/sample_stock.csv" \
+  -F "delimiter=," | python3 -c "import sys, json; print(json.load(sys.stdin)['batch_id'])")
+
+# 4. Run Data Quality validation (E = V + R -> 3 = 2 + 1)
+curl -s -X POST "http://localhost:8000/api/v1/batches/${BATCH_ID}/process" | python3 -m json.tool
+
+# 5. Inspect persisted batch lineage (authenticated)
+curl -s -H "Authorization: Bearer ${TOKEN}" \
+  "http://localhost:8000/api/v1/batches/${BATCH_ID}/lineage" | python3 -m json.tool
+
+# 6. Trigger incremental Gold processing & query curated inventory
+curl -s -X POST "http://localhost:8000/api/v1/sources/${SOURCE_ID}/gold/process" | python3 -m json.tool
+curl -s "http://localhost:8000/api/v1/gold/inventory" | python3 -m json.tool
+```
+
+---
+
+## UI Screenshots
+
+| Login Gateway | Overview Dashboard |
+| :---: | :---: |
+| ![Login Gateway](docs/screenshots/01_login.png) | ![Overview Dashboard](docs/screenshots/02_overview_dashboard.png) |
+
+| Data Quality Engine | Record Lineage |
+| :---: | :---: |
+| ![Data Quality Engine](docs/screenshots/03_data_quality.png) | ![Record Lineage](docs/screenshots/04_record_lineage.png) |
+
+| Gold Analytics |
+| :---: |
+| ![Gold Analytics](docs/screenshots/05_gold_analytics.png) |
 
 ---
 
 ## Automated Tests & Code Quality
 
 ```bash
-# Backend lint & tests (from project root)
+# Backend lint & SQLite unit tests (from project root)
 ruff check app tests alembic
-pytest -v
+pytest tests/ -m "not postgres" -v
 
-# Frontend unit tests (from frontend/)
+# Isolated PostgreSQL integration tests (requires a dedicated *_test database)
+DATAPULSE_TEST_DATABASE_URL="postgresql+psycopg://datapulse_user:datapulse_pass@localhost:5432/datapulse_test" \
+  pytest -m postgres -v
+
+# Frontend unit tests & production build (from frontend/)
 cd frontend
 npx ng test --watch=false
+npx ng build
 ```
 
-- **Backend (`pytest`)**: 233 tests executing against an isolated in-memory SQLite database using FastAPI dependency overrides without requiring an external PostgreSQL instance or live network connectivity.
+- **Backend SQLite Unit & API Suite (`pytest -m "not postgres"`)**: 234 tests executing against an isolated in-memory SQLite database without requiring an external PostgreSQL instance.
+- **Backend PostgreSQL Integration Suite (`pytest -m postgres`)**: 3 end-to-end tests running `alembic upgrade head`, auth, Medallion processing, lineage, and incremental watermarks against an isolated PostgreSQL `*_test` database.
 - **Frontend (`ng test` / Vitest)**: 98 tests across 21 test files covering components, services, guards, and pipes.

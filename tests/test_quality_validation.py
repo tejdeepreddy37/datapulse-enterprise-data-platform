@@ -1185,3 +1185,102 @@ def test_failed_run_retry_isolation(db_session: Session) -> None:
     # Verify Batch 1 records were completely untouched
     _, s1_after = service.list_silver_records(batch1.batch_id)
     assert len(s1_after) == 2
+
+
+def test_list_quality_runs_rejected_and_batch_lineage_endpoints(
+    client: TestClient,
+) -> None:
+    """Verify /quality-runs, /rejected-records, and /batches/{id}/lineage APIs."""
+    # Unauthenticated access must be rejected with HTTP 401
+    assert client.get("/api/v1/quality-runs").status_code == 401
+    assert client.get("/api/v1/rejected-records").status_code == 401
+
+    reg_resp = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "lineage_tester@datapulse.io",
+            "password": "LineagePassword123!",
+            "full_name": "Lineage Tester",
+            "role": "analyst",
+        },
+    )
+    assert reg_resp.status_code == 201
+    headers = {"Authorization": f"Bearer {reg_resp.json()['access_token']}"}
+
+    src_resp = client.post(
+        "/api/v1/sources",
+        json={
+            "name": "Lineage Test Source",
+            "source_type": "csv",
+            "validation_config": {
+                "version": 1,
+                "fields": {
+                    "sku": {"type": "string", "required": True},
+                    "quantity": {"type": "integer", "required": True, "min": 1},
+                    "unit_price": {"type": "number", "required": True, "min": 0.01},
+                    "warehouse": {"type": "string", "required": True},
+                },
+            },
+        },
+    )
+    assert src_resp.status_code == 201
+    source_id = src_resp.json()["id"]
+
+    csv_data = (
+        "sku,quantity,unit_price,warehouse\n"
+        "LIN-1,10,15.0,WH-A\n"
+        "LIN-BAD,-2,15.0,WH-A\n"
+    )
+    ingest_resp = client.post(
+        f"/api/v1/sources/{source_id}/ingest/csv",
+        files={"file": ("lin.csv", csv_data.encode(), "text/csv")},
+        data={"delimiter": ","},
+    )
+    assert ingest_resp.status_code == 200
+    batch_id = ingest_resp.json()["batch_id"]
+
+    # Unauthenticated lineage access must be rejected
+    assert client.get(f"/api/v1/batches/{batch_id}/lineage").status_code == 401
+
+    # Process quality and Gold
+    q_resp = client.post(f"/api/v1/batches/{batch_id}/process")
+    assert q_resp.status_code == 200
+    run_id = q_resp.json()["run_id"]
+
+    gold_resp = client.post(f"/api/v1/sources/{source_id}/gold/process")
+    assert gold_resp.status_code == 200
+
+    # 1. List quality runs filtered by batch_id
+    runs_resp = client.get(
+        f"/api/v1/quality-runs?batch_id={batch_id}", headers=headers
+    )
+    assert runs_resp.status_code == 200
+    runs = runs_resp.json()
+    assert len(runs) == 1
+    assert runs[0]["run_id"] == run_id
+    assert runs[0]["records_examined"] == 2
+
+    # 2. List rejected records across batches
+    rej_resp = client.get(
+        f"/api/v1/rejected-records?batch_id={batch_id}", headers=headers
+    )
+    assert rej_resp.status_code == 200
+    rej_items = rej_resp.json()
+    assert len(rej_items) == 1
+    assert rej_items[0]["batch_id"] == batch_id
+
+    # 3. Persisted batch lineage including Gold promotion
+    lin_resp = client.get(
+        f"/api/v1/batches/{batch_id}/lineage", headers=headers
+    )
+    assert lin_resp.status_code == 200
+    lin = lin_resp.json()
+    assert lin["total_records"] == 2
+    assert lin["quality_run"]["run_id"] == run_id
+    assert lin["source"]["id"] == source_id
+    assert lin["records"][0]["outcome"] == "promoted"
+    assert lin["records"][0]["promoted_to_gold"] is True
+    assert lin["records"][0]["gold_inventory_item_id"] is not None
+    assert lin["records"][1]["outcome"] == "quarantined"
+    assert lin["records"][1]["promoted_to_gold"] is False
+    assert len(lin["records"][1]["rejection_reasons"]) == 1
